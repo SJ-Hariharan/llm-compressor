@@ -9,7 +9,7 @@ export TOKENIZERS_PARALLELISM=false HF_HUB_DISABLE_PROGRESS_BARS=1 LOGURU_LEVEL=
 pip install -q uv 2>&1 | tail -1
 uv venv -q --clear /tmp/v; export VIRTUAL_ENV=/tmp/v PATH=/tmp/v/bin:$PATH
 CT="compressed-tensors @ git+https://github.com/vllm-project/compressed-tensors@c512886"
-git -C lc checkout -q $MAIN; uv pip install -q --torch-backend=auto "$CT" ./lc
+git -C lc checkout -q $MAIN; echo "$CT" > ov.txt; uv pip install -q --torch-backend=auto --overrides ov.txt "$CT" ./lc
 for t in main:$MAIN fix:$FIX; do
   git -C lc checkout -q ${t#*:}; rm -rf site_${t%%:*} lc/build
   uv pip install -q --no-deps --reinstall --no-cache --target site_${t%%:*} ./lc
