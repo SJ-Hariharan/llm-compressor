@@ -10,7 +10,7 @@ from llmcompressor import oneshot
 
 tag, model_id, samples, seq_len, windows = sys.argv[1], sys.argv[2], *map(int, sys.argv[3:6])
 dev = "cuda" if torch.cuda.is_available() else "cpu"
-TYPE = os.environ.get("QTYPE", "float")
+TYPE, SEED = os.environ.get("QTYPE", "float"), int(os.environ.get("SEED", "0"))
 QMAX = {"float": 448, "int": 127.5}[TYPE]
 RECIPE = """
 quant_stage:
@@ -45,6 +45,23 @@ def ppl(model, ids):
         n += w.shape[1] - 1
     return math.exp(loss / n)
 
+def controls(model, ids):
+    # the scales must matter in this forward pass. The model may be offloaded, where an in-place
+    # change of the attribute only changes a temporary copy.
+    for bases in (("k", "v"), ("input",)):
+        saved = []
+        for m in model.modules():
+            for b in bases:
+                if getattr(m, f"{b}_scale", None) is not None:
+                    old = getattr(m, f"{b}_scale").detach().clone()
+                    saved.append((m, f"{b}_scale", old))
+                    update_offload_parameter(m, f"{b}_scale", old * 0.05)
+        broken = ppl(model, ids)
+        for m, name, old in saved:
+            update_offload_parameter(m, name, old)
+        print(f"[{tag}] control, {'/'.join(bases)} scales x0.05 ({len(saved)}): ppl {broken:.4f}")
+    print(f"[{tag}] restored: ppl {ppl(model, ids):.4f}")
+
 def main():
     t = time.time()
     tok = AutoTokenizer.from_pretrained(model_id)
@@ -53,6 +70,7 @@ def main():
     text = "\n\n".join(load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")["text"])
     ids = tok(text, return_tensors="pt").input_ids
     dense = ppl(model, ids)
+    torch.manual_seed(SEED)  # same calibration order for main and fix
     oneshot(model=model, tokenizer=tok, dataset="perfectblend", splits=f"train[:{samples}]", recipe=RECIPE,
             max_seq_length=seq_len, num_calibration_samples=samples)
     names = {m: n for n, m in model.named_modules()}
@@ -69,7 +87,7 @@ def main():
         got = getattr(module, f"{base}_scale").item()
         err[base].append(got / ref - 1)
         rows.append((names.get(module), base, len(hist), hist[0].abs().max().item(), ref * QMAX, got * QMAX))
-    print(f"[{tag}] {TYPE}8 {model_id} {dev} samples={samples} seq_len={seq_len} observers={len(rows)}")
+    print(f"[{tag}] {TYPE}8 seed={SEED} {model_id} {dev} samples={samples} seq_len={seq_len} observers={len(rows)} first ranges {sum(r[3] for r in rows):.6f}")
     for b, e in err.items():
         if e:
             e = torch.tensor(e, dtype=torch.double)
@@ -77,21 +95,9 @@ def main():
                   f"too small by >1%: {(e < -.01).sum()} too large by >1%: {(e > .01).sum()}")
     q = ppl(model, ids)
     print(f"[{tag}] ppl bf16 {dense:.4f} quantized {q:.4f} (wikitext-2 test, {windows} windows of 512)")
-    # controls: the scales must matter in this forward pass. The model may be offloaded, where an
-    # in-place change of the attribute only changes a temporary copy.
-    for bases in (("k", "v"), ("input",)):
-        saved = []
-        for m in model.modules():
-            for b in bases:
-                if getattr(m, f"{b}_scale", None) is not None:
-                    old = getattr(m, f"{b}_scale").detach().clone()
-                    saved.append((m, f"{b}_scale", old))
-                    update_offload_parameter(m, f"{b}_scale", old * 0.05)
-        broken = ppl(model, ids)
-        for m, name, old in saved:
-            update_offload_parameter(m, name, old)
-        print(f"[{tag}] control, {'/'.join(bases)} scales x0.05 ({len(saved)}): ppl {broken:.4f}")
-    print(f"[{tag}] restored: ppl {ppl(model, ids):.4f}; {time.time()-t:.0f} s")
+    if SEED == 0:
+        controls(model, ids)
+    print(f"[{tag}] {time.time()-t:.0f} s")
     json.dump(rows, open(f"scales_{tag}.json", "w"))
 
 if __name__ == "__main__":
