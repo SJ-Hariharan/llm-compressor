@@ -19,7 +19,10 @@ uv pip uninstall -q --python /tmp/v/bin/python llmcompressor
 diff -rq site_main/llmcompressor site_fix/llmcompressor | grep -v version || true
 /tmp/v/bin/python -c "import torch,transformers,compressed_tensors as c;print(torch.__version__,transformers.__version__,c.__version__)"
 git -C lc show origin/exp/ema:ema_exp.py > ema_exp.py
-run() { PYTHONPATH=/tmp/site_$1 /tmp/v/bin/python ema_exp.py "$1" "$M" "$2" "$3" "$4" > log_$1 2>&1 || true; grep -E "^\[$1\]" log_$1 || tail -25 log_$1; }
-echo "== smoke"; run main 4 64 2
-echo "== main vs fix"; run main $N $L $W; run fix $N $L $W
+run() { CUDA_VISIBLE_DEVICES=$5 QTYPE=$6 PYTHONPATH=/tmp/site_$1 /tmp/v/bin/python ema_exp.py "$1" "$M" "$2" "$3" "$4" > log_$1_$6 2>&1 || true; }
+show() { grep -E "^\[" log_$1 || tail -25 log_$1; }
+echo "== smoke"; run main 4 64 2 0 float; show main_float
+for q in float int; do
+  echo "== ${q}8, main vs fix"; run main $N $L $W 0 $q & run fix $N $L $W 1 $q & wait; show main_$q; show fix_$q
+done
 echo "== done in $SECONDS s"
